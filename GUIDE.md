@@ -17,17 +17,18 @@ Keep each stage modular so you can test pieces independently and swap in faster 
 LLMshan/
 ├── .gitignore            # Ignore data/, .venv/, and *.pt checkpoints (keep chats private!)
 ├── GUIDE.md              # This roadmap
-├── helpers.py            # Stage 1: basic tensor & math utilities
-├── autograd.py           # Stage 2: minimal reverse-mode autograd engine
-├── nn_scratch.py         # Stage 3: Linear, Norm, Activations, AdamW from scratch
-├── tokenizer.py          # Stage 4: char-level + Byte-Pair Encoding (BPE)
-├── transformer.py        # Stage 5: Causal Attention, Transformer Block, GPT/Llama LM
-├── train.py              # Stage 6: pretraining loop, LR schedule, checkpointing
-├── generate.py           # Stage 6: sampling (temperature, top-k/top-p, KV cache)
-├── prepare_chat.py       # Stage 7B: Pixel Google Messages XML export parser & cleaner
-├── post_train.py         # Stage 7: Chat SFT + DPO
-├── rl_grpo.py            # Stage 8: Reasoning RL (GRPO on verifiable tasks)
-├── server.py             # Stage 9: FastAPI server to ping LLMshan externally
+├── HOW_LLMS_WORK.md      # Ground-up conceptual walkthrough of how LLMs work
+├── helpers.py            # Stage 0: device check (cuda / mps / cpu)
+├── autograd.py           # Stage 1: minimal reverse-mode autograd engine
+├── nn_scratch.py         # Stage 2: Linear, Norm, Activations, AdamW from scratch
+├── tokenizer.py          # Stage 3: char-level + Byte-Pair Encoding (BPE)
+├── transformer.py        # Stage 4: Causal Attention, Transformer Block, GPT/Llama LM
+├── train.py              # Stage 5: pretraining loop, LR schedule, checkpointing
+├── generate.py           # Stage 5: sampling (temperature, top-k/top-p, KV cache)
+├── prepare_chat.py       # Stage 6B: Pixel Google Messages XML export parser & cleaner
+├── post_train.py         # Stage 6: Chat SFT + DPO
+├── rl_grpo.py            # Stage 7: Reasoning RL (GRPO on verifiable tasks)
+├── server.py             # Stage 8: FastAPI server to ping LLMshan externally
 └── data/                 # Raw chat exports & processed datasets (gitignored)
 ```
 
@@ -59,32 +60,7 @@ print("Using device:", device)
 
 ---
 
-## Stage 1: Tensors, Linear Algebra & Linear Classification
-
-**Goal:** Build intuition for shapes, broadcasting, matrix multiplication, softmax, and cross-entropy loss before using neural network layers.
-
-### What to implement (`helpers.py`)
-1. **Basic ops** (finish `helpers.py` using NumPy or PyTorch tensors):
-   - Vector/matrix addition, dot product, matrix multiplication (`@`), broadcasting checks.
-2. **Numerically stable Softmax:**
-   - Given logits $z \in \mathbb{R}^{B \times C}$:
-     $$\text{softmax}(z_i) = \frac{\exp(z_i - \max_j z_j)}{\sum_k \exp(z_k - \max_j z_j)}$$
-   - Subtracting $\max(z)$ prevents `exp` overflow (`inf`/`nan`).
-3. **Cross-Entropy Loss (via Log-Sum-Exp):**
-   - For logits $z$ and integer targets $y \in \{0, \dots, C-1\}$:
-     $$\mathcal{L}(z, y) = -\log \text{softmax}(z)_y = -z_y + \log \sum_k \exp(z_k)$$
-4. **Linear Classifier with Manual Gradients:**
-   - Model: $\hat{y} = XW + b$, where $X \in \mathbb{R}^{B \times D}, W \in \mathbb{R}^{D \times C}, b \in \mathbb{R}^C$.
-   - Derive and code the analytical gradients $\nabla_W \mathcal{L}$ and $\nabla_b \mathcal{L}$ without `.backward()`, then run a gradient-descent loop on synthetic 2D blobs (e.g., 3 Gaussian clusters).
-
-### Self-checks
-- `softmax(z).sum(dim=-1)` is `1.0` for all rows, even when `z` contains values like `[1000.0, 1001.0, 999.0]`.
-- Compare your analytical $\nabla_W \mathcal{L}$ against finite differences: `(L(W + eps) - L(W - eps)) / (2 * eps)`.
-- Loss on your 2D synthetic classification dataset drops close to `0` and accuracy reaches `> 95%`.
-
----
-
-## Stage 2: Automatic Differentiation from Scratch
+## Stage 1: Automatic Differentiation from Scratch
 
 **Goal:** Understand how `loss.backward()` actually works under the hood before relying on `torch.autograd`.
 
@@ -111,11 +87,11 @@ Implement `backward()` on the root loss node:
 - Build a small expression like `y = (a * b + c).tanh()`, call `y.backward()`, and assert `a.grad`, `b.grad`, `c.grad` match `torch.tensor(..., requires_grad=True)` within `1e-5`.
 - Train a tiny 2-layer MLP on XOR or 2D spirals using **only** your `autograd.py`.
 
-> **Note:** From Stage 3 onward, use `torch.Tensor` with PyTorch's native autograd so your LLM trains in seconds/minutes instead of hours, while still writing the layers, attention, and training loops yourself.
+> **Note:** From Stage 2 onward, use `torch.Tensor` with PyTorch's native autograd so your LLM trains in seconds/minutes instead of hours, while still writing the layers, attention, and training loops yourself.
 
 ---
 
-## Stage 3: Neural Network Building Blocks & Optimizers
+## Stage 2: Neural Network Building Blocks & Optimizers
 
 **Goal:** Implement the core layers and optimizers from raw `torch.Tensor` operations (`torch.nn.Module` optional for parameter tracking, but avoid `nn.Linear`, `nn.LayerNorm`, `nn.MultiheadAttention`, and `torch.optim`).
 
@@ -143,17 +119,17 @@ Implement `backward()` on the root loss node:
 
 ---
 
-## Stage 4: Tokenization (Char-Level + BPE)
+## Stage 3: Tokenization (Char-Level + BPE)
 
 **Goal:** Convert raw text into integer token IDs and back.
 
-### Step 4A: Character-Level Tokenizer (Fast Start)
-Implement a quick char-level tokenizer first so you can test your Transformer in Stage 5 immediately:
+### Step 3A: Character-Level Tokenizer (Fast Start)
+Implement a quick char-level tokenizer first so you can test your Transformer in Stage 4 immediately:
 - Collect `sorted(set(text))` as vocabulary (`vocab_size` ~65 on TinyShakespeare).
 - `encode(s: str) -> list[int]`
 - `decode(ids: list[int]) -> str`
 
-### Step 4B: Minimal Byte-Pair Encoding (BPE) (`tokenizer.py`)
+### Step 3B: Minimal Byte-Pair Encoding (BPE) (`tokenizer.py`)
 Real LLMs operate on subword tokens learned via BPE over UTF-8 bytes (`list(text.encode("utf-8"))`, base vocab `0..255`):
 1. Start with a sequence of integer token IDs (bytes `0..255`).
 2. Count frequency of every adjacent pair `(id_a, id_b)`.
@@ -168,7 +144,7 @@ Real LLMs operate on subword tokens learned via BPE over UTF-8 bytes (`list(text
 
 ---
 
-## Stage 5: The Decoder-Only Transformer
+## Stage 4: The Decoder-Only Transformer
 
 **Goal:** Implement the architecture shared by GPT, Llama, and modern open-weights LLMs.
 
@@ -213,7 +189,7 @@ Real LLMs operate on subword tokens learned via BPE over UTF-8 bytes (`list(text
 
 ---
 
-## Stage 6: Pretraining & Text Generation
+## Stage 5: Pretraining & Text Generation
 
 **Goal:** Train your Transformer on real text and generate samples from it.
 
@@ -253,11 +229,11 @@ Start small so you can iterate in under 2–5 minutes:
 
 ---
 
-## Stage 7: Post-Training — Chat SFT & DPO
+## Stage 6: Post-Training — Chat SFT & DPO
 
 **Goal:** Turn a next-token base model into a chat/instruction follower, then align preferences.
 
-*(Note: A tiny 1M–10M parameter model trained from scratch on TinyShakespeare won't have broad world knowledge, so for Stage 7 & 8 you can either use a tiny synthetic task—like arithmetic, Q&A patterns, or reversing strings—or fine-tune a small pretrained checkpoint like `GPT-2 small` / `Qwen` later.)*
+*(Note: A tiny 1M–10M parameter model trained from scratch on TinyShakespeare won't have broad world knowledge, so for Stage 6 & 7 you can either use a tiny synthetic task—like arithmetic, Q&A patterns, or reversing strings—or fine-tune a small pretrained checkpoint like `GPT-2 small` / `Qwen` later.)*
 
 ### Part A: Supervised Fine-Tuning (SFT) (`post_train.py`)
 1. **Chat Template & Special Tokens:**
@@ -268,7 +244,7 @@ Start small so you can iterate in under 2–5 minutes:
 2. **Loss Masking:**
    - You want the model to learn *how to answer*, not *how to repeat user prompts*.
    - Set target labels to `-100` (`ignore_index=-100` in cross-entropy) for all user prompt tokens, and keep real target token IDs only for `<|assistant|>` response tokens + `<|eos|>`.
-3. **Training:** Fine-tune your Stage 6 checkpoint with a lower learning rate (e.g., `1e-4` or `5e-5`) for a few epochs.
+3. **Training:** Fine-tune your Stage 5 checkpoint with a lower learning rate (e.g., `1e-4` or `5e-5`) for a few epochs.
 
 ### Part B: Direct Preference Optimization (DPO) (`post_train.py`)
 Given triples `(prompt, chosen_response, rejected_response)`:
@@ -284,13 +260,13 @@ Given triples `(prompt, chosen_response, rejected_response)`:
 
 ---
 
-## Stage 7B (Group Chat Track): Make It Sound Like You
+## Stage 6B (Group Chat Track): Make It Sound Like You
 
-**Goal:** Adapt Stage 7 SFT to a real 3-person text group chat from your Pixel so the bot replies in your voice.
+**Goal:** Adapt Stage 6 SFT to a real 3-person text group chat from your Pixel so the bot replies in your voice.
 
 > **Important expectation check:** Training purely from random weights on one group chat (usually a few hundred KB to a few MB) only teaches surface-level phrasing/slang ("style mimicry"), not real English comprehension. To get a bot that actually understands context *and* texts like you:
-> - **Learn the mechanics first** on your Stage 5–6 from-scratch model.
-> - **For a real bot**, either pretrain on a larger general corpus first, or load **GPT-2 (124M)** weights into your Stage 5 Transformer (same decoder-only layout with `LayerNorm`, `GELU`, and `tiktoken` BPE) and fine-tune it on your group chat.
+> - **Learn the mechanics first** on your Stage 4–5 from-scratch model.
+> - **For a real bot**, either pretrain on a larger general corpus first, or load **GPT-2 (124M)** weights into your Stage 4 Transformer (same decoder-only layout with `LayerNorm`, `GELU`, and `tiktoken` BPE) and fine-tune it on your group chat.
 
 ### Step 1: Export the Group Chat from Your Pixel (Google Messages)
 Google Messages on Pixel is separate from Google Chat, so **Google Takeout will not include it**. Use one of these two methods:
@@ -319,12 +295,12 @@ Google Messages on Pixel is separate from Google Chat, so **Google Takeout will 
    ```
 
 ### Step 3: Speaker-Masked SFT (`post_train.py`)
-- Apply the same Stage 7 loss masking (`ignore_index=-100`) to all `<|friend1|>` and `<|friend2|>` tokens so the model reads their messages as context but **only trains to predict `<|me|>`'s replies**.
+- Apply the same Stage 6 loss masking (`ignore_index=-100`) to all `<|friend1|>` and `<|friend2|>` tokens so the model reads their messages as context but **only trains to predict `<|me|>`'s replies**.
 - At inference, pass the last several group messages ending with `<|me|>` and stop generation at `<|eos|>` (or if it starts generating another speaker's tag).
 
 ---
 
-## Stage 8: Reasoning Models & Reinforcement Learning (GRPO)
+## Stage 7: Reasoning Models & Reinforcement Learning (GRPO)
 
 **Goal:** Teach a model to improve on verifiable tasks via trial-and-error RL (the core idea behind modern reasoning models).
 
@@ -344,7 +320,7 @@ Google Messages on Pixel is separate from Google Chat, so **Google Takeout will 
 
 ---
 
-## Stage 9: Serve `LLMshan` Externally (`server.py`)
+## Stage 8: Serve `LLMshan` Externally (`server.py`)
 
 **Goal:** Wrap your trained model in a lightweight HTTP API so you (or friends) can ping `LLMshan` from outside your laptop.
 
@@ -394,8 +370,8 @@ Pick whichever matches how you want to use it:
 ## Recommended Order of Execution
 
 If you want the fastest feedback loop:
-1. **Stage 1 + Stage 2** (`helpers.py`, `autograd.py`) — 1–2 sessions to master gradients & backprop.
-2. **Stage 3 + Stage 4A** (`nn_scratch.py`, char tokenizer) — 1 session to get layers & optimizer ready.
-3. **Stage 5 + Stage 6** (`transformer.py`, `train.py`, `generate.py`) — get your first real text-generating LLM running!
-4. **Stage 4B + Stage 7 / 7B + Stage 8** (`tokenizer.py` BPE, `prepare_chat.py`, `post_train.py`, `rl_grpo.py`) — add BPE, train on your Pixel group chat, and try DPO/GRPO.
-5. **Stage 9** (`server.py`) — expose `LLMshan` over HTTP + a tunnel or VPS so you can ping it from anywhere.
+1. **Stage 1** (`autograd.py`) — 1 session to master gradients & backprop.
+2. **Stage 2 + Stage 3A** (`nn_scratch.py`, char tokenizer) — 1 session to get layers & optimizer ready.
+3. **Stage 4 + Stage 5** (`transformer.py`, `train.py`, `generate.py`) — get your first real text-generating LLM running!
+4. **Stage 3B + Stage 6 / 6B + Stage 7** (`tokenizer.py` BPE, `prepare_chat.py`, `post_train.py`, `rl_grpo.py`) — add BPE, train on your Pixel group chat, and try DPO/GRPO.
+5. **Stage 8** (`server.py`) — expose `LLMshan` over HTTP + a tunnel or VPS so you can ping it from anywhere.

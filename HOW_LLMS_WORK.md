@@ -36,7 +36,7 @@ flowchart TD
 
 | What happens | File in `LLMshan` | Core question it answers |
 |---|---|---|
-| Tensors, softmax, loss, grads | `helpers.py` | How do raw numbers become probabilities and learning signals? |
+| Device check (Stage 0) | `helpers.py` | Is PyTorch running on `mps`, `cuda`, or `cpu`? |
 | Reverse-mode autograd | `autograd.py` | How does `.backward()` know how to nudge millions of weights? |
 | Linear, RMSNorm, SwiGLU, AdamW | `nn_scratch.py` | What are the LEGO bricks and optimizer inside a neural net? |
 | Char & BPE tokenization | `tokenizer.py` | How do we turn strings into integers and back without losing anything? |
@@ -195,7 +195,53 @@ Now we run a **linear classifier** (the **LM Head**) projecting $D \to V$ (`voca
 
 *(Often the LM head shares/ties weights with the input embedding table `wte`: if a hidden vector aligns closely with `"mat"`'s embedding vector, `"mat"` gets a high logit!)*
 
-### Why Training Is Parallel (All Positions at Once!)
+### 5.1 Why Softmax—and Not Something Else?
+
+$$\text{softmax}(z)_i = \frac{e^{z_i}}{\sum_{j=1}^V e^{z_j}}$$
+
+At first glance, exponentiating seems arbitrary. There are infinitely many ways to turn a list of numbers into weights that sum to `1`—why not `z / sum(z)`, `z^2 / sum(z^2)`, or `ReLU(z) / sum(ReLU(z))`?
+
+Every simpler alternative breaks down:
+
+| Candidate | Example on `z = [-2, 1, 3]` | Why it breaks |
+|---|---|---|
+| `z / sum(z)` | `[-1.0, 0.5, 1.5]` | Produces negative "probabilities"; divides by `0` if `sum(z) == 0`. |
+| `z^2 / sum(z^2)` | `[0.29, 0.07, 0.64]` | Huge **negative** scores (`-10`) get **high** probability! |
+| `ReLU(z) / sum(ReLU(z))` | `[0.0, 0.25, 0.75]` | Gives exact `0.0` to negative scores $\implies$ dead gradients and $-\log(0) = \infty$ loss. |
+| **`softmax(z)`** | `[0.006, 0.118, 0.876]` | Positive, order-preserving, smooth everywhere, and shift-invariant. |
+
+More deeply, Softmax isn't an ad-hoc hack—**four independent requirements force you straight to $e^{z_i} / \sum_j e^{z_j}$**:
+
+1. **Shift invariance (only *differences* between scores should matter):**
+   If you add `+10` to every token's score, the relative ranking hasn't changed, so probabilities shouldn't change either. Because `exp(z + c) = exp(c) * exp(z)`, the `exp(c)` factor cancels between numerator and denominator:
+   $$\text{softmax}(z + c) = \text{softmax}(z)$$
+   *(ReLU-normalize and squaring fail this!)* Practically, this means logits only need to represent relative log-preferences ("`"cat"` is +2 better than `"dog"`"), and it is also why subtracting `max(z)` fixes floating-point overflow without changing the answer.
+
+2. **Smooth, differentiable `argmax`:**
+   `argmax` gives `[0, 0, 1]` and has `0` slope almost everywhere—gradients cannot flow backward through it. `exp` stretches gaps so the largest logit wins most of the mass while keeping every entry strictly $> 0$ and infinitely differentiable.
+
+3. **Unique Maximum-Entropy Solution (Why `exp` Specifically?):**
+   In the 2-class case ($z_1, z_2$), Softmax reduces **exactly** to the logistic sigmoid $\sigma(z_1 - z_2)$, where logits are literally log-odds: $\log \frac{p_1}{p_2} = z_1 - z_2$.
+
+   More generally, **entropy** $H(p) = -\sum_i p_i \log p_i$ measures how spread-out and uncommitted a distribution is (`0` when all mass is on one token; maximal when uniform). Why does maximizing entropy mean **"least hidden bias"**?
+   - **No unstated assumptions (Loaded Die example):** Suppose you know a 6-sided die's average roll is `4.5`, and *nothing else*. Picking `[0, 0, 0, 0.5, 0.5, 0]` also averages `4.5`, *but* it sneaks in a huge bias—claiming `1, 2, 3, 6` are impossible without any evidence! Maximizing entropy keeps every outcome alive and spreads probability as evenly as possible while hitting average `4.5`, giving `[0.054, 0.079, 0.114, 0.165, 0.240, 0.347]` (exponential weights—Softmax!).
+   - **Combinatorics:** Over $N$ trials, the number of distinct sequences matching probabilities $p$ grows like $e^{N \cdot H(p)}$. Higher entropy literally means *"can happen in overwhelmingly more ways"* without excluding possibilities arbitrarily.
+
+   Now suppose you want probabilities $p$ that **prefer high linear scores** ($\sum_i p_i z_i$) **without making any extra hidden assumptions** (stay as spread-out/uncommitted as possible, scaled by temperature $T$):
+
+   $$\max_{p} \; \underbrace{\sum_i p_i z_i}_{\text{reward high scores}} \;+\; T \cdot \underbrace{\left(-\sum_i p_i \log p_i\right)}_{\text{stay unbiased (entropy bonus)}} \quad \text{subject to } \sum_i p_i = 1$$
+
+   Taking the derivative with respect to $p_i$ and setting it to zero gives:
+   $$z_i - T(\log p_i + 1) - \lambda = 0 \implies \log p_i = \frac{z_i}{T} - \text{const} \implies p_i = \frac{e^{z_i / T}}{\sum_j e^{z_j / T}}$$
+
+   Because entropy is strictly concave, this solution has **only one global maximum**. That means Softmax ($T=1$) isn't an arbitrary curve—it is the **unique** distribution that balances "pick high-scoring tokens" against "stay maximally non-committal everywhere else." (And it immediately explains temperature $T$: as $T \to 0$ the entropy bonus vanishes and you get `argmax`; as $T \to \infty$ only entropy matters and you get uniform random guessing.)
+
+   *(**KL Divergence connection:** Maximizing entropy $H(p)$ is mathematically identical to minimizing KL divergence against a **uniform** baseline $u_i = 1/V$, because $D_{\text{KL}}(p \,\|\, u) = \log V - H(p)$. Even better: if you replace the uniform baseline with a non-uniform reference model $\pi_{\text{ref}}$ and maximize expected reward minus $T \cdot D_{\text{KL}}(p \,\|\, \pi_{\text{ref}})$, the exact same derivation gives $p_i \propto \pi_{\text{ref}}(i)\, e^{z_i / T}$—which is the core equation behind DPO and RLHF in Section 8!)*
+
+4. **Exact cancellation with Cross-Entropy:**
+   Because Softmax uses $\exp(\cdot)$ and Cross-Entropy uses $-\log(\cdot)$, they are inverses. When you differentiate $-\log(\text{softmax}(z)_y)$, all the messy chain-rule terms collapse into the cleanest possible error signal: $\frac{\partial \mathcal{L}}{\partial z} = P - Y_{\text{one-hot}}$ (*predicted minus target*).
+
+### 5.2 Why Training Is Parallel (All Positions at Once!)
 
 Suppose the training sequence is `[The, cat, sat, on, the, mat]`. Thanks to the causal mask:
 - Position 0 (`[The]`) predicts `"cat"`
@@ -210,7 +256,7 @@ In **one** forward pass on `(B, T)`, the model makes `B * T` simultaneous next-t
 
 ## 6. How the Model Actually Learns (Loss, Autograd & AdamW)
 
-### 6.1 Cross-Entropy Loss = Surprise
+### 6.1 Cross-Entropy Loss = Surprise (Why Not MSE?)
 
 For each position $t$, if the true next token is $y_t$, the loss is:
 
@@ -219,6 +265,8 @@ $$\mathcal{L}_t = -\log P(y_t)$$
 - Confident & right ($P = 0.95$) $\implies$ loss $\approx 0.05$
 - Confident & wrong ($P = 0.01$) $\implies$ loss $\approx 4.61$
 - At initialization (random weights, uniform $1/V$ guessing), loss $\approx \ln(V)$ (e.g., $\ln(65) \approx 4.17$ for char-level, $\ln(50257) \approx 10.82$ for GPT-2).
+
+**Why $-\log P$ instead of squared error $(1 - P)^2$?** With squared error, getting $P = 0.0001$ vs $P = 0.1$ looks almost equally wrong (`0.9998` vs `0.81`), and the softmax derivative near `0` squashes the gradient so learning stalls. With $-\log P$, the $\log$ cancels softmax's $\exp$, giving a linear, un-vanishing error gradient $P - Y_{\text{one-hot}}$ and heavily penalizing confident mistakes.
 
 ### 6.2 Backpropagation (`autograd.py`)
 
@@ -295,7 +343,7 @@ flowchart LR
 - Wrap dialogues in special role tokens:
   `<|user|> What is 2+2? <|assistant|> 4 <|eos|>`
 - **Loss masking (`ignore_index=-100`):** Compute cross-entropy loss **only** on `<|assistant|>` tokens and `<|eos|>`. The model reads the `<|user|>` prompt as context, but never wastes gradient updates trying to predict what the user typed.
-- *(This is also how Stage 7B teaches the model your texting voice using `<|friend1|>`, `<|friend2|>`, and `<|me|>`!)*
+- *(This is also how Stage 6B teaches the model your texting voice using `<|friend1|>`, `<|friend2|>`, and `<|me|>`!)*
 
 ### 8.2 Preference Alignment (DPO — Direct Preference Optimization)
 - Sometimes two answers are both grammatically valid, but one is clearer, safer, or sounds more like you.
@@ -311,6 +359,6 @@ flowchart LR
 
 Every concept above is something you will build directly in this repo:
 
-1. **Foundations (`helpers.py`, `autograd.py`, `nn_scratch.py`):** Build the exact softmax, log-sum-exp loss, backprop engine, `Linear`, `RMSNorm`, `SwiGLU`, and `AdamW` from scratch so nothing feels like magic.
+1. **Foundations (`autograd.py`, `nn_scratch.py`):** Build the backprop engine, `Linear`, `RMSNorm`, `SwiGLU`, and `AdamW` from scratch so nothing feels like magic.
 2. **Language Engine (`tokenizer.py`, `transformer.py`, `train.py`, `generate.py`):** Wire those bricks into BPE + Causal Attention + Blocks, verify zero future-token leakage, overfit 1 batch, train on real text, and sample with a KV cache.
 3. **Assistant & Serving (`prepare_chat.py`, `post_train.py`, `rl_grpo.py`, `server.py`):** Specialize the model on chat/group-chat data or reasoning tasks, then wrap it in FastAPI so you can ping it from anywhere.
